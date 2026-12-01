@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Supplier Dues</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:15px system-ui,sans-serif;background:#f2f5f6;color:#17262b;padding-bottom:76px}
+header{background:#0f4c5c;color:#fff;padding:14px 16px;font-size:19px;font-weight:600}
+main{padding:12px}
+.cards{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
+.card{background:#fff;border-radius:10px;padding:10px 12px;border-left:4px solid #0f4c5c}
+.card small{display:block;color:#5b6d73}.card b{font-size:18px}
+.card.red{border-color:#b3261e}.card.amber{border-color:#c77700}.card.green{border-color:#1e7d46}
+.row{display:flex;gap:8px;margin-bottom:10px}.row>*{flex:1;min-width:0}
+input,select,button{font:inherit;padding:10px;border:1px solid #bccacf;border-radius:8px;background:#fff;color:inherit}
+button{background:#0f4c5c;color:#fff;border-color:#0f4c5c;font-weight:600}
+button.light{background:#fff;color:#0f4c5c}button.danger{background:#fff;color:#b3261e;border-color:#b3261e}
+button.small{padding:5px 10px;font-size:13px}
+.table{overflow:auto;background:#fff;border-radius:10px;max-height:70vh}
+table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:13px}
+th,td{padding:10px 9px;border-bottom:1px solid #e1e8ea;text-align:left}
+th{background:#e3eef0;position:sticky;top:0;z-index:1}
+th:first-child,td:first-child{position:sticky;left:0;background:#fff;max-width:130px;overflow:hidden;text-overflow:ellipsis;font-weight:600}
+th:first-child{background:#e3eef0;z-index:2}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+.tag{display:inline-block;padding:3px 8px;border-radius:20px;font-size:12px;font-weight:600}
+.t-red{background:#fbe3e1;color:#9b1c15}.t-amber{background:#fdefd5;color:#855000}.t-green{background:#dcf2e4;color:#14633a}.t-grey{background:#e8edef;color:#45565c}
+.item{background:#fff;border-radius:10px;padding:12px;margin-bottom:8px}
+.item .line{display:flex;justify-content:space-between;gap:10px;margin-top:4px}
+.empty{text-align:center;color:#5b6d73;padding:30px 12px}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:#fff;border-top:1px solid #d3dee1;z-index:5}
+nav button{flex:1;border:0;border-radius:0;background:#fff;color:#5b6d73;padding:17px 4px;font-size:14px}
+nav button.on{color:#0f4c5c;box-shadow:inset 0 3px #0f4c5c}
+dialog{width:min(94vw,460px);max-height:90vh;border:0;border-radius:14px;padding:16px;color:inherit}
+dialog::backdrop{background:#0008}
+dialog h3{margin:0 0 6px}
+label{display:block;font-size:13px;color:#45565c;margin-top:10px}label input,label select{display:block;width:100%;margin-top:4px;color:#17262b}
+.error{color:#b3261e;margin-top:8px;font-size:14px}
+</style>
+</head>
+<body>
+<header>Supplier Dues</header>
+<main id="main"></main>
+<nav id="nav"></nav>
+<dialog id="dlg"></dialog>
+<script>
+'use strict';
+const KEY = 'supplierDues.v1';
+const blank = () => ({suppliers: [], bills: [], payments: [], nextId: 1});
+let db = blank();
+try { const s = localStorage.getItem(KEY); if (s) db = JSON.parse(s); } catch (e) {}
+let tab = 'dues', filter = 'pending', search = '';
+
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// Money is held in paise (integers) so totals never drift.
+const toPaise = v => Math.round(Number(v) * 100);
+const money = p => '₹' + (p / 100).toLocaleString('en-IN', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const pad = n => String(n).padStart(2, '0');
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`; };
+const utc = s => { const [y,m,d] = s.split('-').map(Number); return Date.UTC(y, m-1, d); };
+const daysBetween = (a, b) => Math.round((utc(b) - utc(a)) / 86400000);
+const addDays = (s, n) => new Date(utc(s) + n * 86400000).toISOString().slice(0, 10);
+const showDate = s => new Date(utc(s)).toLocaleDateString('en-GB', {day:'2-digit', month:'short', year:'numeric', timeZone:'UTC'});
+const supplier = id => db.suppliers.find(s => s.id === id);
+
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(db)); }
+  catch (e) { alert('Could not save data on this device. Take a backup now.'); }
+}
+
+/* ---------- calculations ---------- */
+// A "due" is either a bill or a supplier's opening balance (key OB<supplierId>).
+function paidFor(key) {
+  let t = 0;
+  db.payments.forEach(p => p.alloc.forEach(a => { if (a.key === key) t += a.amount; }));
+  return t;
+}
+function allDues() {
+  const list = [];
+  db.suppliers.forEach(s => {
+    if (s.opening > 0) list.push({key:'OB'+s.id, supplierId:s.id, billNo:'Opening balance', date:s.openingDate, due:s.openingDue, amount:s.opening});
+  });
+  db.bills.forEach(b => list.push({key:'B'+b.id, billId:b.id, supplierId:b.supplierId, billNo:b.billNo, date:b.date, due:b.due, amount:b.amount}));
+  return list.map(d => {
+    const paid = paidFor(d.key), balance = d.amount - paid;
+    return {...d, paid, balance, name: supplier(d.supplierId).name,
+      days: daysBetween(today(), d.due),
+      status: balance <= 0 ? 'Fully paid' : paid > 0 ? 'Partially paid' : 'Unpaid'};
+  }).sort((a, b) => a.due.localeCompare(b.due) || a.name.localeCompare(b.name));
+}
+const openDues = sid => allDues().filter(d => d.supplierId === sid && d.balance > 0);
+function daysText(d) {
+  if (d.balance <= 0) return 'Paid';
+  const n = Math.abs(d.days), unit = n === 1 ? 'day' : 'days';
+  return d.days < 0 ? `${n} ${unit} overdue` : d.days === 0 ? 'Due today' : `${n} ${unit} left`;
+}
+const daysClass = d => d.balance <= 0 ? 't-green' : d.days < 0 ? 't-red' : d.days <= 7 ? 't-amber' : 't-grey';
+const statusClass = s => s === 'Fully paid' ? 't-green' : s === 'Partially paid' ? 't-amber' : 't-grey';
+// Splits a payment over the given dues, oldest due date first.
+function allocate(amount, dues) {
+  const out = [];
+  for (const d of dues) {
+    if (amount <= 0) break;
+    const a = Math.min(amount, d.balance);
+    out.push({key: d.key, amount: a});
+    amount -= a;
+  }
+  return out;
+}
+// For each payment line: did it leave the bill partly paid, or clear it?
+function paymentLines() {
+  const amounts = {}, running = {}, out = [];
+  allDues().forEach(d => amounts[d.key] = d);
+  [...db.payments].sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id).forEach(p => p.alloc.forEach(a => {
+    const d = amounts[a.key];
+    running[a.key] = (running[a.key] || 0) + a.amount;
+    const left = d.amount - running[a.key];
+    out.push({payment:p, name:d.name, billNo:d.billNo, amount:a.amount, left, type: left > 0 ? 'Partial' : 'Full'});
+  }));
+  return out;
+}
+
+/* ---------- screens ---------- */
+function render() {
+  $('#nav').innerHTML = [['dues','Bill Dues'],['suppliers','Suppliers'],['payments','Payments'],['backup','Backup']]
+    .map(([k,t]) => `<button class="${tab===k?'on':''}" onclick="go('${k}')">${t}</button>`).join('');
+  ({dues: duesScreen, suppliers: suppliersScreen, payments: paymentsScreen, backup: backupScreen})[tab]();
+}
+function go(t) { tab = t; render(); scrollTo(0, 0); }
+
+function duesScreen() {
+  const dues = allDues(), open = dues.filter(d => d.balance > 0);
+  const sum = l => money(l.reduce((t, d) => t + d.balance, 0));
+  $('#main').innerHTML = `<div class="cards">
+    <div class="card"><small>Total outstanding</small><b>${sum(open)}</b></div>
+    <div class="card red"><small>Overdue</small><b>${sum(open.filter(d => d.days < 0))}</b></div>
+    <div class="card amber"><small>Due in 0–7 days</small><b>${sum(open.filter(d => d.days >= 0 && d.days <= 7))}</b></div>
+    <div class="card green"><small>Total paid</small><b>${money(dues.reduce((t, d) => t + d.paid, 0))}</b></div></div>
+  <div class="row"><button onclick="billForm()">+ Add bill</button><button class="light" onclick="paymentForm()">+ Payment</button></div>
+  <div class="row"><input id="q" placeholder="Search supplier or bill no" value="${esc(search)}" oninput="search=this.value;duesTable()">
+    <select onchange="filter=this.value;duesTable()">${[['pending','Pending'],['overdue','Overdue'],['week','Due in 7 days'],['partial','Partially paid'],['paid','Fully paid'],['all','All']]
+      .map(([k,t]) => `<option value="${k}" ${filter===k?'selected':''}>${t}</option>`).join('')}</select></div>
+  <div id="list"></div>`;
+  duesTable();
+}
+function duesTable() {
+  const tests = {pending: d => d.balance > 0, overdue: d => d.balance > 0 && d.days < 0,
+    week: d => d.balance > 0 && d.days >= 0 && d.days <= 7, partial: d => d.status === 'Partially paid',
+    paid: d => d.balance <= 0, all: () => true};
+  const q = search.trim().toLowerCase();
+  const rows = allDues().filter(tests[filter]).filter(d => (d.name + ' ' + d.billNo).toLowerCase().includes(q));
+  $('#list').innerHTML = rows.length ? `<div class="table"><table><thead><tr><th>Supplier name</th><th class="num">Bill amount</th><th>Days remaining</th><th>Due date</th><th>Bill date</th><th>Bill no</th><th class="num">Paid</th><th class="num">Balance due</th><th>Payment status</th><th></th></tr></thead><tbody>${rows.map(d => `<tr>
+    <td>${esc(d.name)}</td><td class="num">${money(d.amount)}</td><td><span class="tag ${daysClass(d)}">${daysText(d)}</span></td>
+    <td>${showDate(d.due)}</td><td>${showDate(d.date)}</td><td>${esc(d.billNo)}</td><td class="num">${money(d.paid)}</td><td class="num"><b>${money(d.balance)}</b></td>
+    <td><span class="tag ${statusClass(d.status)}">${d.status}</span></td>
+    <td>${d.balance > 0 ? `<button class="small" onclick="paymentForm(${d.supplierId},'${d.key}')">Pay</button> ` : ''}<button class="small light" onclick="${d.billId ? `billForm(${d.billId})` : `supplierForm(${d.supplierId})`}">Edit</button></td></tr>`).join('')}</tbody></table></div>
+    <p class="empty">Swipe the table sideways to see all columns.</p>`
+    : `<div class="item empty">${db.suppliers.length ? 'No bills match this view.' : 'Start by adding a supplier on the Suppliers tab.'}</div>`;
+}
+function suppliersScreen() {
+  const dues = allDues();
+  $('#main').innerHTML = `<div class="row"><button onclick="supplierForm()">+ Add supplier</button></div>` +
+  ([...db.suppliers].sort((a, b) => a.name.localeCompare(b.name)).map(s => {
+    const mine = dues.filter(d => d.supplierId === s.id);
+    const bills = mine.filter(d => d.billId).reduce((t, d) => t + d.amount, 0);
+    const paid = mine.reduce((t, d) => t + d.paid, 0);
+    const line = (a, b) => `<div class="line"><span>${a}</span><span>${b}</span></div>`;
+    return `<div class="item"><b>${esc(s.name)}</b> <small>${esc(s.phone)}</small>
+      ${line(`Opening balance (${showDate(s.openingDate)})`, money(s.opening))}${line('Add: bills', money(bills))}${line('Less: paid', money(paid))}
+      ${line('<b>Balance due</b>', `<b>${money(s.opening + bills - paid)}</b>`)}
+      <div class="row" style="margin:10px 0 0"><button class="small" onclick="billForm(null,${s.id})">+ Bill</button><button class="small" onclick="paymentForm(${s.id})">Pay</button><button class="small light" onclick="supplierForm(${s.id})">Edit</button></div></div>`;
+  }).join('') || '<div class="item empty">No suppliers yet.</div>');
+}
+function paymentsScreen() {
+  const lines = paymentLines().reverse();
+  $('#main').innerHTML = `<div class="row"><button onclick="paymentForm()">+ Record payment</button></div>` +
+    (lines.length ? `<div class="table"><table><thead><tr><th>Supplier name</th><th class="num">Paid</th><th>Part / full</th><th>Payment date</th><th>Against</th><th class="num">Balance after</th><th>Mode / reference</th><th></th></tr></thead><tbody>${lines.map(l => `<tr>
+      <td>${esc(l.name)}</td><td class="num">${money(l.amount)}</td><td><span class="tag ${l.type==='Full'?'t-green':'t-amber'}">${l.type} payment</span></td>
+      <td>${showDate(l.payment.date)}</td><td>${esc(l.billNo)}</td><td class="num">${money(l.left)}</td><td>${esc(l.payment.mode)} ${esc(l.payment.ref)}</td>
+      <td><button class="small danger" onclick="deletePayment(${l.payment.id})">Delete</button></td></tr>`).join('')}</tbody></table></div>` : '<div class="item empty">No payments recorded yet.</div>');
+}
+function backupScreen() {
+  $('#main').innerHTML = `<div class="item"><b>Reports and backup</b><p>Data is stored only on this phone. Save a backup regularly, and always before uninstalling or updating the app.</p>
+    <div class="row"><button onclick="exportCsv()">Export dues to Excel (CSV)</button></div>
+    <div class="row"><button class="light" onclick="exportBackup()">Save backup file</button></div>
+    <label>Restore from a backup file<input type="file" onchange="restore(this)"></label></div>`;
+}
+
+/* ---------- forms ---------- */
+function openForm(title, body, onSave, onDelete) {
+  const d = $('#dlg');
+  d.innerHTML = `<form novalidate><h3>${title}</h3>${body}<div class="error" id="err"></div>
+    <div class="row" style="margin:14px 0 0"><button type="button" class="light" id="cancel">Cancel</button><button>Save</button></div>
+    ${onDelete ? '<div class="row" style="margin:0"><button type="button" class="danger" id="del">Delete</button></div>' : ''}</form>`;
+  d.querySelector('#cancel').onclick = () => d.close();
+  if (onDelete) d.querySelector('#del').onclick = () => { const m = onDelete(); if (m) $('#err').textContent = m; else render(); };
+  d.querySelector('form').onsubmit = e => {
+    e.preventDefault();
+    const msg = onSave(Object.fromEntries(new FormData(e.target)));
+    if (msg) { $('#err').textContent = msg; return; }
+    save(); d.close(); render();
+  };
+  d.showModal();
+}
+const field = (label, name, value, type = 'text', extra = '') =>
+  `<label>${label}<input name="${name}" type="${type}" value="${esc(value)}" ${extra}></label>`;
+const amountField = (label, name, paise) => field(label, name, paise == null ? '' : paise / 100, 'number', 'min="0" step="0.01" inputmode="decimal"');
+const supplierSelect = (sel, locked) => `<label>Supplier name<select name="supplierId" ${locked?'disabled':''}>${[...db.suppliers].sort((a,b)=>a.name.localeCompare(b.name))
+  .map(s => `<option value="${s.id}" ${s.id===sel?'selected':''}>${esc(s.name)}</option>`).join('')}</select></label>`;
+
+function supplierForm(id) {
+  const s = supplier(id), t = today();
+  openForm(s ? 'Edit supplier' : 'Add supplier',
+    field('Supplier name', 'name', s?.name) + field('Phone (optional)', 'phone', s?.phone, 'tel') +
+    field('Credit period (days)', 'creditDays', s?.creditDays ?? 30, 'number', 'min="0" step="1"') +
+    amountField('Opening balance payable (₹)', 'opening', s ? s.opening : 0) +
+    field('Opening balance date', 'openingDate', s?.openingDate ?? t, 'date') +
+    field('Opening balance due date', 'openingDue', s?.openingDue ?? t, 'date'),
+    v => {
+      const name = v.name.trim(), opening = toPaise(v.opening || 0), creditDays = Number(v.creditDays);
+      if (!name) return 'Enter the supplier name.';
+      if (db.suppliers.some(x => x.id !== id && x.name.toLowerCase() === name.toLowerCase())) return 'This supplier already exists.';
+      if (!(opening >= 0)) return 'Opening balance cannot be negative.';
+      if (!Number.isInteger(creditDays) || creditDays < 0 || creditDays > 3650) return 'Credit period must be 0 to 3650 days.';
+      if (!v.openingDate || !v.openingDue) return 'Enter both opening balance dates.';
+      if (s && opening < paidFor('OB'+id)) return `${money(paidFor('OB'+id))} is already paid against the opening balance.`;
+      const data = {name, phone: v.phone.trim(), creditDays, opening, openingDate: v.openingDate, openingDue: v.openingDue};
+      if (s) Object.assign(s, data); else db.suppliers.push({id: db.nextId++, ...data});
+    },
+    s && (() => {
+      if (db.bills.some(b => b.supplierId === id) || db.payments.some(p => p.supplierId === id)) return 'Delete this supplier\'s payments and bills first.';
+      if (!confirm('Delete this supplier?')) return ' ';
+      db.suppliers = db.suppliers.filter(x => x.id !== id); save(); $('#dlg').close();
+    }));
+}
+function billForm(id, sid) {
+  if (!db.suppliers.length) { alert('Add a supplier first.'); return supplierForm(); }
+  const b = db.bills.find(x => x.id === id);
+  const first = [...db.suppliers].sort((a,c)=>a.name.localeCompare(c.name))[0];
+  const s = supplier(b?.supplierId ?? sid) || first, date = b?.date ?? today();
+  openForm(b ? 'Edit bill' : 'Add bill',
+    supplierSelect(s.id, !!b) + field('Bill number', 'billNo', b?.billNo) + amountField('Bill amount (₹)', 'amount', b?.amount) +
+    field('Bill date', 'date', date, 'date') + field('Due date', 'due', b?.due ?? addDays(date, s.creditDays), 'date'),
+    v => {
+      const supplierId = b ? b.supplierId : Number(v.supplierId), billNo = v.billNo.trim(), amount = toPaise(v.amount);
+      if (!billNo) return 'Enter the bill number.';
+      if (!(amount > 0)) return 'Enter a bill amount above zero.';
+      if (!v.date || !v.due) return 'Enter the bill date and due date.';
+      if (v.due < v.date) return 'Due date cannot be before the bill date.';
+      if (db.bills.some(x => x.id !== id && x.supplierId === supplierId && x.billNo.toLowerCase() === billNo.toLowerCase())) return 'This bill number is already entered for this supplier.';
+      if (b && amount < paidFor('B'+id)) return `${money(paidFor('B'+id))} is already paid against this bill.`;
+      const data = {supplierId, billNo, amount, date: v.date, due: v.due};
+      if (b) Object.assign(b, data); else db.bills.push({id: db.nextId++, ...data});
+    },
+    b && (() => {
+      if (paidFor('B'+id) > 0) return 'Delete the payments on this bill first.';
+      if (!confirm('Delete this bill?')) return ' ';
+      db.bills = db.bills.filter(x => x.id !== id); save(); $('#dlg').close();
+    }));
+  // New bills: due date follows the supplier's credit period.
+  if (!b) {
+    const f = $('#dlg form');
+    const update = () => { if (f.date.value) f.due.value = addDays(f.date.value, supplier(Number(f.supplierId.value)).creditDays); };
+    f.supplierId.onchange = update; f.date.onchange = update;
+  }
+}
+function paymentForm(sid, key) {
+  const owing = db.suppliers.filter(s => openDues(s.id).length).sort((a,b)=>a.name.localeCompare(b.name));
+  if (!owing.length || (sid && !owing.some(s => s.id === sid))) return alert('Nothing is outstanding.');
+  sid = sid || owing[0].id;
+  openForm('Record payment',
+    `<label>Supplier name<select name="supplierId">${owing.map(s => `<option value="${s.id}" ${s.id===sid?'selected':''}>${esc(s.name)}</option>`).join('')}</select></label>
+     <label>Pay against<select name="against"></select></label>
+     <label>Payment type<select name="type"><option value="full">Full payment</option><option value="part">Partial payment</option></select></label>` +
+    amountField('Amount paid (₹)', 'amount') + field('Payment date', 'date', today(), 'date') +
+    '<label>Mode<select name="mode"><option>Cash</option><option>UPI</option><option>Bank transfer</option><option>Cheque</option></select></label>' +
+    field('Reference / cheque no (optional)', 'ref', ''),
+    v => {
+      const supplierId = Number(v.supplierId), open = openDues(supplierId);
+      const targets = v.against === 'auto' ? open : open.filter(d => d.key === v.against);
+      const total = targets.reduce((t, d) => t + d.balance, 0);
+      const amount = v.type === 'full' ? total : toPaise(v.amount);
+      if (!(amount > 0)) return 'Enter the amount paid.';
+      if (amount > total) return `Amount is more than the balance of ${money(total)}.`;
+      if (v.type === 'part' && amount === total) return 'This clears the balance. Choose Full payment.';
+      if (!v.date) return 'Enter the payment date.';
+      db.payments.push({id: db.nextId++, supplierId, date: v.date, mode: v.mode, ref: v.ref.trim(), alloc: allocate(amount, targets)});
+    });
+  const f = $('#dlg form');
+  const setAmount = () => {
+    const open = openDues(Number(f.supplierId.value));
+    const total = open.filter(d => f.against.value === 'auto' || d.key === f.against.value).reduce((t, d) => t + d.balance, 0);
+    const full = f.type.value === 'full';
+    f.amount.readOnly = full; f.amount.value = full ? total / 100 : '';
+  };
+  const setDues = () => {
+    f.against.innerHTML = '<option value="auto">All pending (oldest due first)</option>' + openDues(Number(f.supplierId.value))
+      .map(d => `<option value="${d.key}">${esc(d.billNo)} – ${money(d.balance)}</option>`).join('');
+    if (key) f.against.value = key;
+    if (!f.against.value) f.against.value = 'auto';
+    setAmount();
+  };
+  f.supplierId.onchange = () => { key = null; setDues(); };
+  f.against.onchange = setAmount; f.type.onchange = setAmount;
+  setDues();
+}
+function deletePayment(id) {
+  const p = db.payments.find(x => x.id === id);
+  const total = p.alloc.reduce((t, a) => t + a.amount, 0);
+  if (!confirm(`Delete the whole payment of ${money(total)} dated ${showDate(p.date)}?`)) return;
+  db.payments = db.payments.filter(x => x.id !== id); save(); render();
+}
+
+/* ---------- export and backup ---------- */
+function download(name, mime, content) {
+  if (window.AndroidBridge) return AndroidBridge.saveFile(name, mime, content);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([content], {type: mime})); a.download = name; a.click();
+}
+function csvText() {
+  // Leading apostrophe stops spreadsheet apps running typed text as a formula.
+  const cell = v => { let s = String(v); if (typeof v === 'string' && /^[=+\-@]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
+  const rows = [['Supplier name','Bill no','Bill date','Due date','Bill amount','Paid','Balance due','Days remaining','Payment status']];
+  allDues().forEach(d => rows.push([d.name, d.billNo, d.date, d.due, d.amount/100, d.paid/100, d.balance/100, daysText(d), d.status]));
+  return '﻿' + rows.map(r => r.map(cell).join(',')).join('\r\n');
+}
+function exportCsv() { download(`supplier-dues-${today()}.csv`, 'text/csv', csvText()); }
+function exportBackup() { download(`supplier-backup-${today()}.json`, 'application/json', JSON.stringify(db)); }
+function validBackup(x) {
+  const int = Number.isInteger, date = s => /^\d{4}-\d{2}-\d{2}$/.test(s), text = s => typeof s === 'string';
+  if (!x || ![x.suppliers, x.bills, x.payments].every(Array.isArray) || !int(x.nextId)) return false;
+  const ids = new Set(x.suppliers.map(s => s.id)), keys = new Set([...x.suppliers.map(s => 'OB'+s.id), ...x.bills.map(b => 'B'+b.id)]);
+  return x.suppliers.every(s => int(s.id) && text(s.name) && int(s.opening) && int(s.creditDays) && date(s.openingDate) && date(s.openingDue))
+    && x.bills.every(b => int(b.id) && ids.has(b.supplierId) && text(b.billNo) && int(b.amount) && date(b.date) && date(b.due))
+    && x.payments.every(p => int(p.id) && ids.has(p.supplierId) && date(p.date) && Array.isArray(p.alloc) && p.alloc.every(a => keys.has(a.key) && int(a.amount)));
+}
+function restore(input) {
+  const file = input.files[0]; if (!file) return;
+  const r = new FileReader();
+  r.onload = () => {
+    let x; try { x = JSON.parse(r.result); } catch (e) {}
+    if (!validBackup(x)) return alert('This is not a valid backup file.');
+    if (!confirm('Replace all current data with this backup?')) return;
+    db = x; save(); go('dues');
+  };
+  r.readAsText(file);
+}
+window.handleBack = () => { if ($('#dlg').open) { $('#dlg').close(); return true; } if (tab !== 'dues') { go('dues'); return true; } return false; };
+window.refreshApp = () => { if (!$('#dlg').open && tab === 'dues') render(); };
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshApp(); });
+render();
+</script>
+</body>
+</html>
